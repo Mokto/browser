@@ -1110,7 +1110,7 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
     // stack of their own: one is done once an entry of a shallower one pops.
     const Entry = struct { node: *Node, level: u32 };
     var levels: std.ArrayList(HitLevel) = .empty;
-    try levels.append(frame.local_arena, .{ .element = null, .facts = .{}, .row = false, .top = 0, .left = 0, .up = 0, .stacking = &.{} });
+    try levels.append(frame.local_arena, .{ .element = null, .facts = .{}, .row = false, .top = 0, .left = 0, .up = 0, .stacking = &.{}, .clip = .{} });
     var stack: std.ArrayList(Entry) = .empty;
     try stack.append(frame.local_arena, .{ .node = root, .level = 0 });
 
@@ -1153,7 +1153,8 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
             // that starts below y: a positioned box in it can sit higher.
             var left: ?f64 = null;
             var stacking: ?*const StyleManager.Stacking = null;
-            if (inert == false and facts.hittable and y >= top and y <= top + (recorded_height orelse layout.boxHeight(element, owner))) {
+            const clip = HitLevel.clipOf(levels.items, level, element, facts, style_manager);
+            if (inert == false and facts.hittable and clip.holds(x, y, ignore_x) and y >= top and y <= top + (recorded_height orelse layout.boxHeight(element, owner))) {
                 var inside = true;
                 if (ignore_x == false) {
                     // only bother calculating the horiziontal position for
@@ -1180,6 +1181,21 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
                 }
                 continue;
             }
+            var child_clip = clip;
+            if (facts.contents == false and element.isRootContainer() == false) {
+                // Its overflow doesn't paint, so it can't be hit there
+                const axes = style_manager.overflowClipAxes(element);
+                if (axes.y) {
+                    child_clip.top = @max(child_clip.top, top);
+                    child_clip.bottom = @min(child_clip.bottom, top + (recorded_height orelse layout.boxHeight(element, owner)));
+                }
+                if (axes.x and ignore_x == false) {
+                    const l = left orelse HitLevel.leftOf(levels.items, element, facts, level, owner, frame);
+                    left = l;
+                    child_clip.left = @max(child_clip.left, l);
+                    child_clip.right = @min(child_clip.right, l + element.boxAxis(frame, .width));
+                }
+            }
             try levels.append(frame.local_arena, .{
                 .element = element,
                 .facts = facts,
@@ -1190,6 +1206,7 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
                 .band = band,
                 .inert = inert,
                 .stacking = stacking,
+                .clip = child_clip,
             });
             level = @intCast(levels.items.len - 1);
         }
@@ -1235,6 +1252,40 @@ const HitLevel = struct {
     // the parent's when equal: most levels never read it, and a level is
     // copied for each element with children the walk visits.
     stacking: ?*const StyleManager.Stacking = null,
+    // Where its in-flow children can be hit: the boxes of it and its
+    // ancestors that clip their overflow (overflow other than visible)
+    clip: Clip,
+
+    const Clip = struct {
+        left: f64 = -std.math.inf(f64),
+        right: f64 = std.math.inf(f64),
+        top: f64 = -std.math.inf(f64),
+        bottom: f64 = std.math.inf(f64),
+
+        fn holds(self: Clip, x: f64, y: f64, ignore_x: bool) bool {
+            return y >= self.top and y <= self.bottom and (ignore_x or (x >= self.left and x <= self.right));
+        }
+    };
+
+    // The clip `element` is under, `index` its parent's level. A fixed box
+    // escapes every ancestor's, an absolute one those below its containing
+    // block (CSS Overflow 3 §3).
+    fn clipOf(levels: []const HitLevel, index: u32, element: *Element, facts: StyleManager.HitFacts, style_manager: *StyleManager) Clip {
+        switch (facts.position) {
+            .fixed => return .{},
+            .absolute => {
+                const base = style_manager.containingBlock(element) orelse return .{};
+                var i = index;
+                while (levels[i].element != base) : (i = levels[i].up) {
+                    if (i == 0) {
+                        return .{};
+                    }
+                }
+                return levels[i].clip;
+            },
+            .static, .relative, .sticky => return levels[index].clip,
+        }
+    }
 
     // Drops the levels from `keep` up: their subtrees are walked. When
     // recording, each one's band is final, and part of its parent's.
