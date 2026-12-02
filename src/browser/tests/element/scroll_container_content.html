@@ -63,3 +63,28 @@
   testing.expectEqual(400, pinned.getBoundingClientRect().top);
 }
 </script>
+
+<div id="aligned" style="height:100px; width:200px; overflow:auto">
+  <div style="height:300px"></div>
+  <div id="row" style="height:20px"></div>
+  <div style="height:300px"></div>
+</div>
+
+<script id="scroll_into_view_aligns_as_asked">
+{
+  const aligned = document.getElementById('aligned');
+  const row = document.getElementById('row');
+  row.scrollIntoView({ block: 'center' });
+  testing.expectEqual(260, aligned.scrollTop);
+  row.scrollIntoView({ block: 'start' });
+  testing.expectEqual(300, aligned.scrollTop);
+  row.scrollIntoView({ block: 'end' });
+  testing.expectEqual(220, aligned.scrollTop);
+  aligned.scrollTop = 0;
+  row.scrollIntoView(false);
+  testing.expectEqual(220, aligned.scrollTop);
+  aligned.scrollTop = 0;
+  row.scrollIntoView();
+  testing.expectEqual(300, aligned.scrollTop);
+}
+</script>
