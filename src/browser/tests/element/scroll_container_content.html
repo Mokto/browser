@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+<body style="margin:0">
+<div id="list" style="height:100px; width:200px; overflow:auto">
+  <div style="height:300px"></div>
+  <div id="item" style="height:20px"></div>
+  <div style="height:300px"></div>
+</div>
+<div id="outer" style="height:100px; width:200px; overflow:hidden">
+  <div style="height:150px"></div>
+  <div id="inner" style="height:80px; overflow:auto">
+    <div style="height:200px"></div>
+    <div id="deep" style="height:20px"></div>
+  </div>
+</div>
+<div id="pinned-in" style="height:50px; overflow:auto">
+  <div style="height:500px"></div>
+  <div id="pinned" style="position:fixed; top:400px; left:0; width:50px; height:10px"></div>
+</div>
+</body>
+
+<script id="a_scroll_moves_the_content">
+{
+  const list = document.getElementById('list');
+  const item = document.getElementById('item');
+  testing.expectEqual(300, item.getBoundingClientRect().top);
+  list.scrollTop = 250;
+  testing.expectEqual(50, item.getBoundingClientRect().top);
+  testing.expectEqual('item', document.elementFromPoint(100, 55)?.id);
+  list.scrollTop = 0;
+  testing.expectEqual(300, item.getBoundingClientRect().top);
+}
+</script>
+
+<script id="scroll_into_view_scrolls_the_container">
+{
+  const list = document.getElementById('list');
+  const item = document.getElementById('item');
+  item.scrollIntoView({ block: 'nearest' });
+  // Its bottom at the container's
+  testing.expectEqual(220, list.scrollTop);
+  testing.expectEqual(80, item.getBoundingClientRect().top);
+  testing.expectEqual('item', document.elementFromPoint(100, 90)?.id);
+}
+</script>
+
+<script id="scroll_into_view_scrolls_each_container">
+{
+  const deep = document.getElementById('deep');
+  deep.scrollIntoView({ block: 'nearest' });
+  const r = deep.getBoundingClientRect();
+  const outer = document.getElementById('outer').getBoundingClientRect();
+  testing.expectEqual(true, r.top >= outer.top && r.bottom <= outer.bottom);
+  testing.expectEqual('deep', document.elementFromPoint(100, r.top + 5)?.id);
+}
+</script>
+
+<script id="a_fixed_box_stays_put">
+{
+  const pinned = document.getElementById('pinned');
+  document.getElementById('pinned-in').scrollTop = 100;
+  testing.expectEqual(400, pinned.getBoundingClientRect().top);
+}
+</script>

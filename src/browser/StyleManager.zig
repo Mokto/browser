@@ -110,6 +110,10 @@ inline_bumps: usize = 0,
 // geometryVersion).
 origin_bumps: usize = 0,
 
+// Element scrolls: they move the boxes inside, not the layout (see
+// layout.ownScroll), so they only reach what a hit reads.
+scroll_bumps: usize = 0,
+
 // A box that sizes others by its content couldn't be flagged (see
 // setSizesOthers), in the layout memo's current version.
 unscoped_sizing: bool = false,
@@ -3907,6 +3911,14 @@ pub fn overflowAxes(self: *StyleManager, el: *Element) Element.ScrollAxes {
     return .{ .x = x, .y = y };
 }
 
+/// The axes along which a script can scroll `el`: its overflow is hidden,
+/// auto, scroll or overlay (clip makes no scroll container).
+pub fn scrollContainerAxes(self: *StyleManager, el: *Element) Element.ScrollAxes {
+    self.rebuildIfDirty() catch return .{};
+    const x, const y = self.geometry.ownPair(self.arena.allocator(), el, "overflow_x_couples", "overflow_y_couples", self.frame);
+    return .{ .x = x, .y = y };
+}
+
 /// The axes along which `el` keeps a scroll from chaining out of it: its own
 /// computed overscroll-behavior on that axis is contain or none. No ancestor
 /// walk.
@@ -5294,7 +5306,12 @@ const HitBands = struct {
 // or focus change does through BoxScope: extent_bumps when the layout memo
 // kept the rest, layout_bumps when it couldn't.
 fn hitVersion(self: *const StyleManager) usize {
-    return self.extentVersion() + self.inline_bumps;
+    return self.extentVersion() + self.inline_bumps + self.scroll_bumps;
+}
+
+/// An element's scroll position changed
+pub fn elementScrolled(self: *StyleManager) void {
+    self.scroll_bumps += 1;
 }
 
 /// Bumped by every change that can resize or move a box, a transform

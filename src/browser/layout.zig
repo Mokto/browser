@@ -932,10 +932,25 @@ pub const Origin = struct {
     x: f64 = 0,
     y: f64 = 0,
 
-    fn plus(self: Origin, other: Origin) Origin {
+    pub fn plus(self: Origin, other: Origin) Origin {
         return .{ .x = self.x + other.x, .y = self.y + other.y };
     }
+
+    pub fn minus(self: Origin, other: Origin) Origin {
+        return .{ .x = self.x - other.x, .y = self.y - other.y };
+    }
 };
+
+/// How far a scroll container's scroll position moves the boxes it
+/// contains. html and body scroll the viewport, which client coordinates
+/// already account for.
+pub fn ownScroll(self: *Element, owner: *Frame) Origin {
+    if (self.isRootContainer()) {
+        return .{};
+    }
+    const position = owner.page.element_scroll_positions.get(self) orelse return .{};
+    return .{ .x = @floatFromInt(position.x), .y = @floatFromInt(position.y) };
+}
 
 /// The box's top-left in document coordinates: boxTop and
 /// Element.horizontalPosition in one walk up, reading each box's style once.
@@ -982,11 +997,10 @@ fn originStep(el: *Element, self: *Element, owner: *Frame, frame: *Frame) Origin
             const vertical = Anchor.vertical(el, owner);
             const horizontal = Anchor.horizontal(el, owner);
             if (vertical != null and horizontal != null) {
-                // Both against its containing block
-                return .{
-                    .delta = .{ .x = el.translateX(frame) + horizontal.?.offset, .y = vertical.?.offset },
-                    .up = vertical.?.base,
-                };
+                // Both against its containing block, which scrolls it
+                const anchored: Origin = .{ .x = el.translateX(frame) + horizontal.?.offset, .y = vertical.?.offset };
+                const base = vertical.?.base orelse return .{ .delta = anchored, .up = null };
+                return .{ .delta = anchored.minus(ownScroll(base, owner)), .up = base };
             }
             if (vertical != null or horizontal != null) {
                 return .{ .delta = .{ .x = el.horizontalPosition(frame), .y = boxTop(el, owner) }, .up = null };
@@ -996,6 +1010,8 @@ fn originStep(el: *Element, self: *Element, owner: *Frame, frame: *Frame) Origin
     delta.x += el.translateX(frame) + marginOn(el, .left, owner);
 
     const parent = el.asNode().flatTreeParentElement(owner) orelse return .{ .delta = delta, .up = null };
+    // In its parent's content, which the parent's scroll moves
+    delta = delta.minus(ownScroll(parent, owner));
     delta.y += boxOffset(el, parent, owner);
     delta.x += contentStart(parent, .width, owner);
     const alongside = style_manager.alongside(el);

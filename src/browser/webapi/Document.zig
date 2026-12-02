@@ -1110,7 +1110,7 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
     // stack of their own: one is done once an entry of a shallower one pops.
     const Entry = struct { node: *Node, level: u32 };
     var levels: std.ArrayList(HitLevel) = .empty;
-    try levels.append(frame.local_arena, .{ .element = null, .facts = .{}, .row = false, .top = 0, .left = 0, .up = 0, .stacking = &.{}, .clip = .{} });
+    try levels.append(frame.local_arena, .{ .element = null, .facts = .{}, .row = false, .top = 0, .left = 0, .up = 0, .stacking = &.{}, .clip = .{}, .shift = .{} });
     var stack: std.ArrayList(Entry) = .empty;
     try stack.append(frame.local_arena, .{ .node = root, .level = 0 });
 
@@ -1133,6 +1133,9 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
             }
             const facts = style_manager.hitFacts(element);
             const top = layout.boxTopAt(element, facts.position, above.element, above.top, owner);
+            // Where the scroll containers it's in have moved it
+            const shift = HitLevel.shiftOf(levels.items, level, element, facts, style_manager);
+            const shown_top = top - shift.y;
             if (facts.display_none) {
                 if (recording) {
                     style_manager.setHitBand(element, .none);
@@ -1147,20 +1150,21 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
             }
             // Recording needs it for every box, a hit only once y is past the top
             const recorded_height: ?f64 = if (recording) layout.boxHeight(element, owner) else null;
-            const band: StyleManager.HitBand = if (recorded_height) |height| .of(top, height) else .none;
+            const band: StyleManager.HitBand = if (recorded_height) |height| .of(shown_top, height) else .none;
             // Unlike display:none, visibility and pointer-events let a child
             // opt back in, so the subtree is still walked. So is a subtree
             // that starts below y: a positioned box in it can sit higher.
             var left: ?f64 = null;
             var stacking: ?*const StyleManager.Stacking = null;
             const clip = HitLevel.clipOf(levels.items, level, element, facts, style_manager);
-            if (inert == false and facts.hittable and clip.holds(x, y, ignore_x) and y >= top and y <= top + (recorded_height orelse layout.boxHeight(element, owner))) {
+            if (inert == false and facts.hittable and clip.holds(x, y, ignore_x) and y >= shown_top and y <= shown_top + (recorded_height orelse layout.boxHeight(element, owner))) {
                 var inside = true;
                 if (ignore_x == false) {
                     // only bother calculating the horiziontal position for
                     // elements contained by the vertical band
                     const l = HitLevel.leftOf(levels.items, element, facts, level, owner, frame);
-                    inside = x >= l and x <= l + element.boxAxis(frame, .width);
+                    const shown_left = l - shift.x;
+                    inside = x >= shown_left and x <= shown_left + element.boxAxis(frame, .width);
                     left = l;
                 }
                 if (inside) {
@@ -1186,14 +1190,14 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
                 // Its overflow doesn't paint, so it can't be hit there
                 const axes = style_manager.overflowClipAxes(element);
                 if (axes.y) {
-                    child_clip.top = @max(child_clip.top, top);
-                    child_clip.bottom = @min(child_clip.bottom, top + (recorded_height orelse layout.boxHeight(element, owner)));
+                    child_clip.top = @max(child_clip.top, shown_top);
+                    child_clip.bottom = @min(child_clip.bottom, shown_top + (recorded_height orelse layout.boxHeight(element, owner)));
                 }
                 if (axes.x and ignore_x == false) {
                     const l = left orelse HitLevel.leftOf(levels.items, element, facts, level, owner, frame);
                     left = l;
-                    child_clip.left = @max(child_clip.left, l);
-                    child_clip.right = @min(child_clip.right, l + element.boxAxis(frame, .width));
+                    child_clip.left = @max(child_clip.left, l - shift.x);
+                    child_clip.right = @min(child_clip.right, l - shift.x + element.boxAxis(frame, .width));
                 }
             }
             try levels.append(frame.local_arena, .{
@@ -1207,6 +1211,7 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
                 .inert = inert,
                 .stacking = stacking,
                 .clip = child_clip,
+                .shift = if (facts.contents) shift else shift.plus(layout.ownScroll(element, owner)),
             });
             level = @intCast(levels.items.len - 1);
         }
@@ -1255,6 +1260,30 @@ const HitLevel = struct {
     // Where its in-flow children can be hit: the boxes of it and its
     // ancestors that clip their overflow (overflow other than visible)
     clip: Clip,
+    // How far the scroll containers it and its ancestors are have moved its
+    // in-flow children from where layout puts them (top and left stay
+    // layout's)
+    shift: layout.Origin,
+
+    // The scroll shift `element` is under, `index` its parent's level. A
+    // fixed box stays put, an absolute one moves with its containing block's
+    // content.
+    fn shiftOf(levels: []const HitLevel, index: u32, element: *Element, facts: StyleManager.HitFacts, style_manager: *StyleManager) layout.Origin {
+        switch (facts.position) {
+            .fixed => return .{},
+            .absolute => {
+                const base = style_manager.containingBlock(element) orelse return .{};
+                var i = index;
+                while (levels[i].element != base) : (i = levels[i].up) {
+                    if (i == 0) {
+                        return .{};
+                    }
+                }
+                return levels[i].shift;
+            },
+            .static, .relative, .sticky => return levels[index].shift,
+        }
+    }
 
     const Clip = struct {
         left: f64 = -std.math.inf(f64),

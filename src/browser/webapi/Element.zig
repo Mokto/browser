@@ -2358,10 +2358,57 @@ const ScrollIntoViewOpts = union {
 };
 pub fn scrollIntoView(self: *Element, opts: ?ScrollIntoViewOpts, frame: *Frame) void {
     _ = opts;
+    self.revealInScrollContainers(frame);
     // Scroll the window so the element's top is brought into the viewport.
     // Same top as getBoundingClientRect.
     const y = self.documentOrigin(frame).y;
     frame.window.scrollTo(.{ .x = 0 }, @trunc(@max(0, y)), frame) catch {};
+}
+
+// Each scroll container that moves the element, nearest first, scrolls the
+// least that brings the element's box inside its own (block and inline
+// `nearest`): its top or left edge when the element is above or left of it
+// or larger, its bottom or right one when below or right of it.
+fn revealInScrollContainers(self: *Element, frame: *Frame) void {
+    const owner = self.ownerFrame(frame) orelse return;
+    const style_manager = &owner._style_manager;
+    var el = self;
+    while (true) {
+        // The box el is placed in, as layout.boxOrigin walks: a positioned
+        // box's containing block, a fixed one's being the viewport
+        const container = switch (style_manager.position(el)) {
+            .absolute, .fixed => style_manager.containingBlock(el),
+            .static, .relative, .sticky => el.asNode().flatTreeParentElement(owner),
+        } orelse return;
+        el = container;
+        if (container.isRootContainer()) {
+            return;
+        }
+        const axes = style_manager.scrollContainerAxes(container);
+        if (axes.x == false and axes.y == false) {
+            continue;
+        }
+        const target = self.documentOrigin(frame);
+        const box = container.documentOrigin(frame);
+        const left = if (axes.x) revealDelta(target.x, self.boxAxis(frame, .width), box.x, container.clientAxis(frame, .width)) else 0;
+        const top = if (axes.y) revealDelta(target.y, self.boxAxis(frame, .height), box.y, container.clientAxis(frame, .height)) else 0;
+        if (left != 0 or top != 0) {
+            _ = container.writeScroll(.{ .by = .{
+                .left = if (left != 0) @intFromFloat(left) else null,
+                .top = if (top != 0) @intFromFloat(top) else null,
+            } }, frame) catch {};
+        }
+    }
+}
+
+// How far to scroll a box of `size` at `start` into a scrollport at
+// `port_start` of `port_size`, whole pixels away from it
+fn revealDelta(start: f64, size: f64, port_start: f64, port_size: f64) f64 {
+    if (start < port_start or size > port_size) {
+        return @floor(start - port_start);
+    }
+    const overflow = start + size - (port_start + port_size);
+    return if (overflow > 0) @ceil(overflow) else 0;
 }
 
 // The scrollTo/scrollBy argument shape shared with Window: positional (x, y)
@@ -2451,6 +2498,7 @@ fn writeScroll(self: *Element, write: ScrollWrite, frame: *Frame) !bool {
     }
     gop.value_ptr.x = x;
     gop.value_ptr.y = y;
+    owner._style_manager.elementScrolled();
     Frame.observers.intersectionScrolled(owner);
     try self.scheduleScrollEvents(gop.value_ptr, owner);
     return true;
