@@ -78,6 +78,15 @@ layout_bumps: usize = 0,
 // Inline height writes that reached the root, see extentVersion.
 extent_bumps: usize = 0,
 
+// The layout version a height was last taken from an ancestor's in (see
+// noteDerivedHeight). Starts past any version.
+derived_heights_version: usize = std.math.maxInt(usize),
+
+// The flex columns layout.sizeColumn is sizing, innermost last: their items'
+// heights aren't known yet, so a percentage of one is of an auto height
+// (see ColumnSizing).
+column_sizing: ColumnSizing = .{},
+
 // The sibling count :nth-child() and the like last walked for, kept from one
 // rule to the next (see nthCache).
 nth: SelectorList.NthCache,
@@ -3286,6 +3295,11 @@ fn heightWritten(self: *StyleManager, el: *Element) void {
         // stale: the next read resets it
         return;
     }
+    if (self.derived_heights_version == memo.version) {
+        // A height taken from an ancestor's can be anywhere below the write
+        self.bumpLayout();
+        return;
+    }
     if (memo.map.getPtr(el)) |entry| {
         entry.drop(.box_height);
     }
@@ -4060,6 +4074,126 @@ pub fn isFlexRowItem(self: *StyleManager, el: *Element) bool {
     const parent = self.boxParent(el) orelse return false;
     const parent_vis = self.visibilityProps(parent);
     return parent_vis.display == .flex and parent_vis.flex_column == false;
+}
+
+/// An in-flow child of a column flex container: one of the column's flex
+/// items. Null for any other element, else the column.
+pub fn flexColumnOf(self: *StyleManager, el: *Element) ?*Element {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    const vis = self.visibilityProps(el);
+    if (vis.position.outOfFlow() or vis.box == .contents or vis.display == .none) {
+        return null;
+    }
+    const parent = self.boxParent(el) orelse return null;
+    const parent_vis = self.visibilityProps(parent);
+    return if (parent_vis.display == .flex and parent_vis.flex_column) parent else null;
+}
+
+/// A row flex item that takes the row's height: align-self stretch, or
+/// auto under a row whose align-items is stretch (normal is stretch too).
+pub fn stretchesInRow(self: *StyleManager, el: *Element, row: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    const stretch, const no_stretch = self.geometry.ownPair(self.arena.allocator(), el, "self_stretch", "self_no_stretch", self.frame);
+    if (stretch or no_stretch) {
+        return stretch;
+    }
+    return self.geometry.ownProp(self.arena.allocator(), row, "items_no_stretch", self.frame) == false;
+}
+
+/// A percentage height, as a share of the containing block's; null for any
+/// other height
+pub fn heightPercent(self: *StyleManager, el: *Element) ?Percent {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    return self.geometryProps(el).height.percentage();
+}
+
+/// Whether a top or bottom margin is auto: it takes the free space, so the
+/// box isn't stretched
+pub fn autoBlockMargin(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    const top, const bottom = self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame);
+    return top.unit == .auto or bottom.unit == .auto;
+}
+
+pub fn growsInColumn(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return self.geometry.ownProp(self.arena.allocator(), el, "flex_grow", self.frame);
+}
+
+/// While a flex column's items are measured, their heights are their
+/// content's: a percentage of one resolves as auto. The heights cached in
+/// the meantime are dropped once the column is sized, if any of them read
+/// such a percentage, so they are measured again against the item's height.
+pub const ColumnSizing = struct {
+    columns: [16]*Element = undefined,
+    len: u8 = 0,
+    // A percentage was taken as auto
+    deferred: bool = false,
+    // The elements a height was cached for during the outermost sizing
+    cached: std.ArrayList(*Element) = .empty,
+
+    pub fn sizing(self: *const ColumnSizing, column: *Element) bool {
+        for (self.columns[0..self.len]) |c| {
+            if (c == column) return true;
+        }
+        return false;
+    }
+};
+
+/// Starts sizing `column`'s items; false when too deeply nested, which
+/// leaves them at their own heights.
+pub fn enterColumnSizing(self: *StyleManager, column: *Element) bool {
+    const sizing = &self.column_sizing;
+    if (sizing.len == sizing.columns.len) {
+        return false;
+    }
+    sizing.columns[sizing.len] = column;
+    sizing.len += 1;
+    return true;
+}
+
+pub fn exitColumnSizing(self: *StyleManager) void {
+    const sizing = &self.column_sizing;
+    sizing.len -= 1;
+    if (sizing.len != 0) {
+        return;
+    }
+    defer {
+        sizing.cached.clearRetainingCapacity();
+        sizing.deferred = false;
+    }
+    if (sizing.deferred == false) {
+        return;
+    }
+    const memo = self.freshLayoutMemo() orelse return;
+    for (sizing.cached.items) |el| {
+        const entry = memo.map.getPtr(el) orelse continue;
+        entry.drop(.box_height);
+        entry.drop(.content_height);
+    }
+}
+
+fn heightCached(self: *StyleManager, el: *Element) void {
+    if (self.column_sizing.len == 0) {
+        return;
+    }
+    // The frame's arena: a rebuild during the sizing resets the style one
+    self.column_sizing.cached.append(self.frame.page_arena, el) catch {
+        // Can't be dropped later: drop everything now
+        self.bumpLayout();
+    };
+}
+
+/// Some box's height was taken from an ancestor's (a percentage, a flex
+/// item's): a height written later can move it, so it drops the layout
+/// rather than the part above the write (see heightWritten).
+pub fn noteDerivedHeight(self: *StyleManager) void {
+    self.derived_heights_version = self.layoutVersion();
 }
 
 /// A flex container that wraps its items onto new lines instead of
@@ -4988,6 +5122,9 @@ pub fn setCacheLayout(self: *StyleManager, el: *Element, comptime kind: LayoutKi
     _ = self.freshLayoutMemo() orelse return;
     const entry = self.layoutEntry(el) orelse return;
     entry.put(@field(LayoutMemo.Measure, @tagName(kind)), value);
+    if (comptime kind == .box_height or kind == .content_height) {
+        self.heightCached(el);
+    }
 }
 
 pub const CachedHeights = struct {
@@ -5008,6 +5145,7 @@ pub fn setCacheHeights(self: *StyleManager, el: *Element, content: f64, box: f64
     const entry = self.layoutEntry(el) orelse return;
     entry.put(.content_height, content);
     entry.put(.box_height, box);
+    self.heightCached(el);
 }
 
 /// el's content height wraps text at its computed width (see
@@ -7733,7 +7871,7 @@ const Visibility = struct {
 /// An element's box: its size and how it scrolls.
 const Geometry = struct {
     const Declared = struct {
-        const names = [_][]const u8{ "overflow-x", "overflow-y", "overscroll-behavior-x", "overscroll-behavior-y", "width", "height", "min-width", "max-width", "min-height", "max-height", "flex", "flex-grow", "flex-shrink", "flex-basis", "margin", "margin-inline", "margin-block", "margin-left", "margin-right", "margin-top", "margin-bottom", "margin-inline-start", "margin-inline-end", "margin-block-start", "margin-block-end", "inset", "inset-inline", "left", "right", "inset-inline-start", "inset-inline-end", "inset-block", "top", "bottom", "inset-block-start", "inset-block-end", "z-index", "padding", "padding-inline", "padding-block", "padding-top", "padding-right", "padding-bottom", "padding-left", "padding-inline-start", "padding-inline-end", "padding-block-start", "padding-block-end", "box-sizing", "aspect-ratio" };
+        const names = [_][]const u8{ "overflow-x", "overflow-y", "overscroll-behavior-x", "overscroll-behavior-y", "width", "height", "min-width", "max-width", "min-height", "max-height", "flex", "flex-grow", "flex-shrink", "flex-basis", "margin", "margin-inline", "margin-block", "margin-left", "margin-right", "margin-top", "margin-bottom", "margin-inline-start", "margin-inline-end", "margin-block-start", "margin-block-end", "inset", "inset-inline", "left", "right", "inset-inline-start", "inset-inline-end", "inset-block", "top", "bottom", "inset-block-start", "inset-block-end", "z-index", "padding", "padding-inline", "padding-block", "padding-top", "padding-right", "padding-bottom", "padding-left", "padding-inline-start", "padding-inline-end", "padding-block-start", "padding-block-end", "box-sizing", "aspect-ratio", "align-items", "align-self", "place-items", "place-self" };
 
         overflow_x_scrolls: ?bool = null,
         overflow_x_clips: ?bool = null,
@@ -7768,9 +7906,22 @@ const Geometry = struct {
         padding_left: ?Length = null,
         aspect_ratio: ?Ratio = null,
         aspect_ratio_auto: ?bool = null,
+        items_no_stretch: ?bool = null,
+        self_stretch: ?bool = null,
+        self_no_stretch: ?bool = null,
 
         fn apply(self: *Declared, id: properties.Id, value: []const u8) void {
             switch (id) {
+                .@"align-items", .@"place-items" => {
+                    const keyword = firstToken(value) orelse return;
+                    self.items_no_stretch = !stretches(keyword);
+                },
+                .@"align-self", .@"place-self" => {
+                    const keyword = firstToken(value) orelse return;
+                    const auto = std.ascii.eqlIgnoreCase(keyword, "auto");
+                    self.self_stretch = !auto and stretches(keyword);
+                    self.self_no_stretch = !auto and !stretches(keyword);
+                },
                 .@"overflow-x" => {
                     self.overflow_x_scrolls = overflowScrolls(value);
                     self.overflow_x_clips = overflowClips(value);
@@ -8004,6 +8155,16 @@ const Geometry = struct {
             return overflowScrolls(value) or std.ascii.eqlIgnoreCase(value, "hidden");
         }
 
+        fn firstToken(value: []const u8) ?[]const u8 {
+            var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
+            return it.next();
+        }
+
+        // normal behaves as stretch for a flex item (CSS Box Alignment 3)
+        fn stretches(keyword: []const u8) bool {
+            return std.ascii.eqlIgnoreCase(keyword, "stretch") or std.ascii.eqlIgnoreCase(keyword, "normal");
+        }
+
         fn flexGrows(value: []const u8) bool {
             const number = std.fmt.parseFloat(f64, std.mem.trim(u8, value, &std.ascii.whitespace)) catch return false;
             return number > 0;
@@ -8196,7 +8357,7 @@ const Geometry = struct {
         return .{ .value = value, .unit = if (percent) .percent else .px };
     }
 
-    const Computed = packed struct(u757) {
+    const Computed = packed struct(u760) {
         overflow_x_scrolls: bool = false,
         overflow_x_clips: bool = false,
         overflow_y_clips: bool = false,
@@ -8241,6 +8402,12 @@ const Geometry = struct {
         // with it of the content box.
         aspect_ratio: Ratio = .{},
         aspect_ratio_auto: bool = true,
+        // align-items other than stretch (or normal): its flex items keep
+        // their own height
+        items_no_stretch: bool = false,
+        // align-self: stretch, or one that isn't: auto when neither
+        self_stretch: bool = false,
+        self_no_stretch: bool = false,
     };
 
     // Memory optimization. We usedto store each value as a

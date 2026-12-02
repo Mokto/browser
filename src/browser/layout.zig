@@ -1315,38 +1315,78 @@ pub fn boxHeight(self: *Element, owner: *Frame) f64 {
     const fill = StyleManager.fill_check.enter(style_manager);
     defer StyleManager.fill_check.exit(fill);
 
-    const own = self.getElementAxis(owner, .height);
     if (self.isRootContainer()) {
+        const own = self.getElementAxis(owner, .height);
         style_manager.setCacheLayout(self, .box_height, own.value);
         return own.value;
     }
-    const edges: Edges = .of(self, .height, true, owner);
-    if (own.explicit) {
-        const height = clampHeight(self, edges.outer(own.value), edges, owner);
-        style_manager.setCacheLayout(self, .box_height, height);
-        return height;
+    if (style_manager.flexColumnOf(self)) |column| {
+        if (definiteInnerHeight(column, owner)) |space| {
+            if (sizeColumn(column, space, owner)) {
+                if (style_manager.getCachedHeights(self).box) |height| {
+                    return height;
+                }
+            }
+        }
     }
-    if (insetHeight(self, edges, owner)) |height| {
+    const own = ownHeight(self, cached.content, owner);
+    switch (own.source) {
+        .declared => style_manager.setCacheLayout(self, .box_height, own.height),
+        .derived => {
+            style_manager.noteDerivedHeight();
+            style_manager.setCacheLayout(self, .box_height, own.height);
+        },
         // Not cached: it follows its containing block's height, which no
         // write to that block reaches
-        return height;
+        .insets => {},
+        .content => |content| style_manager.setCacheHeights(self, content, own.height),
+    }
+    return own.height;
+}
+
+const OwnHeight = struct {
+    height: f64,
+    source: union(enum) {
+        declared,
+        // From an ancestor's height: a percentage, a stretched flex item
+        derived,
+        insets,
+        content: f64,
+    },
+};
+
+// A box's height before a flex column sizes it: what boxHeight gives any
+// other box. Caches only the content height it measures.
+fn ownHeight(self: *Element, cached_content: ?f64, owner: *Frame) OwnHeight {
+    const style_manager = &owner._style_manager;
+    const own = self.getElementAxis(owner, .height);
+    const edges: Edges = .of(self, .height, true, owner);
+    if (own.explicit) {
+        return .{ .height = clampHeight(self, edges.outer(own.value), edges, owner), .source = .declared };
+    }
+    if (percentHeight(self, owner)) |height| {
+        return .{ .height = clampHeight(self, edges.outer(height), edges, owner), .source = .derived };
+    }
+    if (insetHeight(self, edges, owner)) |height| {
+        return .{ .height = height, .source = .insets };
+    }
+    if (stretchedHeight(self, owner)) |height| {
+        return .{ .height = clampHeight(self, @max(height, edges.padding), edges, owner), .source = .derived };
     }
     if (style_manager.aspectRatio(self)) |aspect| {
-        return ratioHeight(self, aspect, edges, cached, owner);
+        return ratioHeight(self, aspect, edges, cached_content, owner);
     }
-    // A size container lands here when its height comes from around it (a
-    // percentage, a stretch), which isn't resolved: its content's stands in,
-    // as for any other box. Its queries don't read it, see queryHeight.
-    const content = cached.content orelse measureContentHeight(self, owner);
+    // A size container lands here when its height comes from around it and
+    // that isn't definite: its content's stands in, as for any other box.
+    // Its queries don't read it, see queryHeight.
+    const content = cached_content orelse measureContentHeight(self, owner);
     // The fallback stands in for an empty box, padding included
-    const height = clampHeight(self, @max(own.value, content + edges.padding), edges, owner);
-    style_manager.setCacheHeights(self, content, height);
-    return height;
+    return .{ .height = clampHeight(self, @max(own.value, content + edges.padding), edges, owner), .source = .{ .content = content } };
 }
 
 // The height its aspect ratio gives the box's used width. A box with
 // content is no shorter than it (min-height: auto); a replaced box has none.
-fn ratioHeight(self: *Element, aspect: StyleManager.UsedAspectRatio, edges: Edges, cached: StyleManager.CachedHeights, owner: *Frame) f64 {
+fn ratioHeight(self: *Element, aspect: StyleManager.UsedAspectRatio, edges: Edges, cached_content: ?f64, owner: *Frame) OwnHeight {
     const style_manager = &owner._style_manager;
     style_manager.setHeightReadsWidth(self);
     const height = if (aspect.border_box)
@@ -1354,14 +1394,201 @@ fn ratioHeight(self: *Element, aspect: StyleManager.UsedAspectRatio, edges: Edge
     else
         aspect.ratio.heightOf(innerWidth(self, owner)) + edges.padding;
     if (self.getTag().isReplacedOrControl() or style_manager.sizeContainment(self) == .size) {
-        const clamped = clampHeight(self, height, edges, owner);
-        style_manager.setCacheLayout(self, .box_height, clamped);
-        return clamped;
+        return .{ .height = clampHeight(self, height, edges, owner), .source = .declared };
     }
-    const content = cached.content orelse measureContentHeight(self, owner);
-    const clamped = clampHeight(self, @max(height, content + edges.padding), edges, owner);
-    style_manager.setCacheHeights(self, content, clamped);
-    return clamped;
+    const content = cached_content orelse measureContentHeight(self, owner);
+    return .{ .height = clampHeight(self, @max(height, content + edges.padding), edges, owner), .source = .{ .content = content } };
+}
+
+// A percentage height of a containing block whose height is definite, as
+// the size `box-sizing` names; null for any other (it's auto, CSS 2
+// §10.5). An absolutely positioned box's is of the block's padding box.
+fn percentHeight(self: *Element, owner: *Frame) ?f64 {
+    const style_manager = &owner._style_manager;
+    const percent = style_manager.heightPercent(self) orelse return null;
+    const base = style_manager.containingBlock(self) orelse {
+        return percent.of(@floatFromInt(owner.page.getViewport().height));
+    };
+    const space = if (style_manager.isOutOfFlow(self)) blk: {
+        if (definiteHeight(base, owner) == false) return null;
+        break :blk boxHeight(base, owner);
+    } else definiteInnerHeight(base, owner) orelse return null;
+    return @max(0, percent.of(space));
+}
+
+// A flex row's item that stretches to the row's height (align-self, and
+// the row's align-items): the row's content height, less its margins. Only
+// when the row's height is definite: otherwise it's the tallest item's,
+// which the line height already is.
+fn stretchedHeight(self: *Element, owner: *Frame) ?f64 {
+    const style_manager = &owner._style_manager;
+    if (style_manager.isFlexRowItem(self) == false) {
+        return null;
+    }
+    const row = style_manager.boxParent(self) orelse return null;
+    if (style_manager.flexWraps(row) or style_manager.stretchesInRow(self, row) == false or style_manager.autoBlockMargin(self)) {
+        return null;
+    }
+    const space = definiteInnerHeight(row, owner) orelse return null;
+    const top, const bottom = blockMargins(self, owner);
+    return space - top - bottom;
+}
+
+/// Whether the box's height is known without laying out its content (CSS
+/// Sizing 3 "definite"): a percentage height of its content box resolves.
+pub fn definiteHeight(self: *Element, owner: *Frame) bool {
+    const style_manager = &owner._style_manager;
+    if (self.isRootContainer()) {
+        return style_manager.rootHeight(self) != null;
+    }
+    if (style_manager.hasDisplayNone(self) or style_manager.widthSizing(self) == .contents) {
+        return false;
+    }
+    if (style_manager.flexColumnOf(self)) |column| {
+        if (style_manager.column_sizing.sizing(column)) {
+            // Its height is being worked out from its content's
+            style_manager.column_sizing.deferred = true;
+            return false;
+        }
+        if (definiteHeight(column, owner)) {
+            return true;
+        }
+    }
+    if (self.getElementAxis(owner, .height).explicit or style_manager.heightInsets(self) != null) {
+        return true;
+    }
+    if (style_manager.heightPercent(self) != null) {
+        const base = style_manager.containingBlock(self) orelse return true;
+        return definiteHeight(base, owner);
+    }
+    if (style_manager.isFlexRowItem(self)) {
+        const row = style_manager.boxParent(self) orelse return false;
+        if (style_manager.flexWraps(row) or style_manager.stretchesInRow(self, row) == false or style_manager.autoBlockMargin(self)) {
+            return false;
+        }
+        return definiteHeight(row, owner);
+    }
+    return false;
+}
+
+/// The content box's height, when it's definite: what a percentage height
+/// of a child is of.
+pub fn definiteInnerHeight(self: *Element, owner: *Frame) ?f64 {
+    if (definiteHeight(self, owner) == false) {
+        return null;
+    }
+    if (self.isRootContainer()) {
+        const height = owner._style_manager.rootHeight(self) orelse return null;
+        return Edges.of(self, .height, true, owner).inner(height);
+    }
+    return innerHeight(self, owner);
+}
+
+// Sizes a flex column's items from its definite content height (CSS
+// Flexbox 1 §9.7, with every grow and shrink factor 1: only whether one is
+// 0 is known): they grow into the free space, or shrink out of the
+// overflow in proportion to their bases, no further than their min-height.
+// Caches each item's height. False when nesting stopped it.
+fn sizeColumn(column: *Element, space: f64, owner: *Frame) bool {
+    const style_manager = &owner._style_manager;
+    if (style_manager.enterColumnSizing(column) == false) {
+        return false;
+    }
+    const Item = struct {
+        el: *Element,
+        base: f64,
+        min: f64,
+        max: f64,
+        margins: f64,
+        flexes: bool,
+        size: f64 = 0,
+        frozen: bool = false,
+    };
+    var items: std.ArrayList(Item) = .empty;
+    var taken: f64 = 0;
+    {
+        defer style_manager.exitColumnSizing();
+        var children: TreeWalker.FlatChildren = .init(column.asNode(), .{ .frame = owner });
+        while (children.next()) |node| {
+            const el = node.is(Element) orelse continue;
+            if (style_manager.flexColumnOf(el) != column) {
+                continue;
+            }
+            const edges: Edges = .of(el, .height, true, owner);
+            const own = ownHeight(el, null, owner);
+            const base = if (style_manager.flexZeroBasis(el)) edges.padding else own.height;
+            const limits = style_manager.heightLimits(el);
+            // min-height: auto is the content's height, unless the box
+            // clips its overflow (CSS Flexbox 1 §4.5)
+            const min = if (limits.min) |m| edges.outer(m) else if (style_manager.overflowClipAxes(el).y) edges.padding else @min(contentHeight(el, owner) + edges.padding, if (own.source == .declared) own.height else std.math.inf(f64));
+            const top, const bottom = blockMargins(el, owner);
+            items.append(owner.local_arena, .{
+                .el = el,
+                .base = base,
+                .min = min,
+                .max = if (limits.max) |m| edges.outer(m) else std.math.inf(f64),
+                .margins = top + bottom,
+                .flexes = false,
+            }) catch return false;
+            taken += top + bottom;
+        }
+    }
+    if (items.items.len > 1) {
+        taken += style_manager.gap(column, .height) * @as(f64, @floatFromInt(items.items.len - 1));
+    }
+    var bases: f64 = 0;
+    for (items.items) |item| {
+        bases += item.base;
+    }
+    const grows = space - taken - bases >= 0;
+    for (items.items) |*item| {
+        item.flexes = if (grows) style_manager.growsInColumn(item.el) else style_manager.flexShrinks(item.el) and item.base > 0;
+        if (item.flexes == false) {
+            item.size = std.math.clamp(item.base, item.min, @max(item.min, item.max));
+            item.frozen = true;
+        }
+    }
+    // Each round freezes the items the min or max limits, until none does
+    var rounds = items.items.len;
+    while (rounds > 0) : (rounds -= 1) {
+        var free = space - taken;
+        var count: f64 = 0;
+        var weights: f64 = 0;
+        for (items.items) |item| {
+            if (item.frozen) {
+                free -= item.size;
+            } else {
+                free -= item.base;
+                count += 1;
+                weights += item.base;
+            }
+        }
+        if (count == 0) {
+            break;
+        }
+        var clamped = false;
+        for (items.items) |*item| {
+            if (item.frozen) {
+                continue;
+            }
+            const share = if (grows) free / count else if (weights > 0) free * item.base / weights else 0;
+            const size = item.base + share;
+            const limited = std.math.clamp(size, item.min, @max(item.min, item.max));
+            item.size = limited;
+            if (limited != size) {
+                item.frozen = true;
+                clamped = true;
+            }
+        }
+        if (clamped == false) {
+            break;
+        }
+    }
+    style_manager.noteDerivedHeight();
+    for (items.items) |item| {
+        style_manager.setCacheLayout(item.el, .box_height, @max(0, item.size));
+    }
+    return true;
 }
 
 // The height of a box that spans between its vertical insets (see
